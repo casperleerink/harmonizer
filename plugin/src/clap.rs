@@ -1,0 +1,96 @@
+use crate::Harmonizer;
+use nice_plug::wrapper::{
+    clap::{
+        CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, PluginDescriptor, Wrapper, clap_host, clap_plugin,
+        clap_plugin_descriptor, clap_plugin_entry, clap_plugin_factory,
+    },
+    setup_logger,
+};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    ptr,
+    sync::{Arc, LazyLock},
+};
+
+#[unsafe(no_mangle)]
+#[used]
+pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
+    clap_version: CLAP_VERSION,
+    init: Some(init),
+    deinit: Some(deinit),
+    get_factory: Some(factory),
+};
+
+static FACTORY: clap_plugin_factory = clap_plugin_factory {
+    get_plugin_count: Some(count),
+    get_plugin_descriptor: Some(descriptor),
+    create_plugin: Some(create),
+};
+
+static DESCRIPTOR: LazyLock<PluginDescriptor> = LazyLock::new(PluginDescriptor::for_plugin::<Harmonizer>);
+
+extern "C" fn init(_: *const c_char) -> bool {
+    setup_logger::<Harmonizer>();
+    true
+}
+
+extern "C" fn deinit() {}
+
+unsafe extern "C" fn factory(id: *const c_char) -> *const c_void {
+    if !id.is_null() && unsafe { CStr::from_ptr(id) } == CLAP_PLUGIN_FACTORY_ID {
+        ptr::from_ref(&FACTORY).cast()
+    } else {
+        ptr::null()
+    }
+}
+
+extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
+    1
+}
+
+extern "C" fn descriptor(_: *const clap_plugin_factory, index: u32) -> *const clap_plugin_descriptor {
+    if index == 0 { DESCRIPTOR.clap_plugin_descriptor() } else { ptr::null() }
+}
+
+#[repr(C)]
+struct Instance {
+    table: clap_plugin,
+    host: *const clap_host,
+    original: *const clap_plugin,
+}
+
+unsafe extern "C" fn create(
+    _: *const clap_plugin_factory,
+    host: *const clap_host,
+    id: *const c_char,
+) -> *const clap_plugin {
+    if host.is_null() || id.is_null() || unsafe { CStr::from_ptr(id) } != DESCRIPTOR.clap_id() {
+        return ptr::null();
+    }
+    let wrapper = Arc::into_raw(unsafe { Wrapper::<Harmonizer>::new(host) });
+    let original = unsafe { (*wrapper).clap_plugin.as_ptr() };
+    let table = clap_plugin { get_extension: Some(extension), destroy: Some(destroy), ..unsafe { *original } };
+    Box::into_raw(Box::new(Instance { table, host, original })).cast()
+}
+
+unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
+    if plugin.is_null() || id.is_null() {
+        return ptr::null();
+    }
+    let instance = unsafe { &*plugin.cast::<Instance>() };
+    if unsafe { CStr::from_ptr(id) } == c"clap.gui" {
+        let host = unsafe { &*instance.host };
+        if host.get_extension.is_none_or(|get| unsafe { get(host, id) }.is_null()) {
+            return ptr::null();
+        }
+    }
+    let get = unsafe { (*instance.original).get_extension };
+    get.map_or(ptr::null(), |get| unsafe { get(instance.original, id) })
+}
+
+unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
+    let instance = unsafe { Box::from_raw(plugin.cast_mut().cast::<Instance>()) };
+    if let Some(release) = unsafe { (*instance.original).destroy } {
+        unsafe { release(instance.original) };
+    }
+}

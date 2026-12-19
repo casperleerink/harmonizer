@@ -1,0 +1,15 @@
+[package]
+name = "harmony-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustfft.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+midly.workspace = true

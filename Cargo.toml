@@ -1,0 +1,53 @@
+[workspace]
+members = ["engine", "plugin", "xtask"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+harmony-engine = { path = "engine" }
+rustfft = "6.4"
+hound = "3.5"
+midly = { version = "0.5.3", default-features = false, features = ["std"] }
+nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3", "assert_process_allocs"] }
+nice-plug-xtask = "0.1.1"
+clack-host = "0.2"
+clack-extensions = { version = "0.2", features = ["clack-host", "latency", "gui", "params"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7a92d24d63d9be8480e3e475489d2a4d0ed48c8d", default-features = false, features = ["metal-backend"] }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSCursor", "NSEvent", "NSResponder", "NSTrackingArea", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSRunLoop", "NSString", "NSTimer", "block2"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+redundant_clone = "deny"
+unwrap_used = "deny"
+let_underscore_must_use = "deny"
+large_stack_arrays = "warn"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package]
+harmony-engine = { opt-level = 3 }
+rustfft = { opt-level = 3 }
+rune = { opt-level = 2 }
+
+[profile.release]
+strip = "debuginfo"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "7a92d24d63d9be8480e3e475489d2a4d0ed48c8d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "7a92d24d63d9be8480e3e475489d2a4d0ed48c8d" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7a92d24d63d9be8480e3e475489d2a4d0ed48c8d" }
