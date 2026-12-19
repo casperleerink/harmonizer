@@ -264,6 +264,7 @@ impl Keyboard {
         sound: &Sound,
         expression: Option<f32>,
         hop: usize,
+        drive: f32,
     ) {
         self.cursor = (self.cursor + 1) % STAGGER;
         self.frames[self.cursor].clone_from(source);
@@ -309,7 +310,7 @@ impl Keyboard {
             voice.pan += 0.114 * (pan - voice.pan);
             let lag = ((STAGGER - 1) as f32 * sound.movement * (0.5 + 0.5 * voice.color)).round() as usize;
             let frame = &self.frames[(self.cursor + STAGGER - lag.min(STAGGER - 1)) % STAGGER];
-            voice.cycle.prepare(transform, frame, hz(pitch), hz(vowel), hop);
+            voice.cycle.prepare(transform, frame, hz(pitch), hz(vowel), hop, drive);
         }
     }
 

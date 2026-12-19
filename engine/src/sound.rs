@@ -29,7 +29,7 @@ impl Sound {
         root: 48,
         formant: 0.0,
         resample: 0.0,
-        breath: 0.65,
+        breath: 0.38,
         drive: 0.0,
         movement: 0.32,
         glide_ms: 0.0,
@@ -41,17 +41,17 @@ impl Sound {
     };
 
     pub const CREEK: Self = Self {
-        direct: 0.48,
-        tuned: 0.56,
-        keys: 0.95,
-        anchor: 0.22,
+        direct: 0.58,
+        tuned: 0.42,
+        keys: 1.0,
+        anchor: 0.18,
         root: 56,
-        formant: -0.6,
+        formant: -0.8,
         resample: 0.95,
-        breath: 0.64,
-        drive: 0.47,
-        movement: 0.09,
-        glide_ms: 14.0,
+        breath: 0.28,
+        drive: 0.0,
+        movement: 0.08,
+        glide_ms: 10.0,
         release_ms: 32.0,
         purity: 0.0,
         width: 0.98,
@@ -72,18 +72,17 @@ impl Sound {
     };
 
     pub const TALK: Self = Self {
-        direct: 0.12,
+        direct: 0.22,
         keys: 1.0,
         root: 53,
-        formant: 0.2,
+        formant: -0.2,
         resample: 0.58,
-        breath: 0.76,
-        drive: 0.34,
+        breath: 0.6,
         movement: 0.06,
-        glide_ms: 14.0,
+        glide_ms: 10.0,
         release_ms: 84.0,
         width: 0.84,
-        space: 0.16,
+        space: 0.09,
         ..Self::ENSEMBLE
     };
 

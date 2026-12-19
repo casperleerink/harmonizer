@@ -39,8 +39,8 @@ impl Input {
         self.tracker.push(mono - self.dc);
     }
 
-    pub(crate) fn pitch(&mut self) -> Pitch {
-        self.tracker.measure()
+    pub(crate) fn measure(&mut self) -> (Pitch, f32) {
+        (self.tracker.measure(), self.tracker.power)
     }
 
     #[inline]

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod analysis;
+mod breath;
 mod input;
 mod keyboard;
 mod mix;
@@ -80,7 +81,7 @@ impl Engine {
             input: Input::new(rate, timing.lookahead),
             keyboard: Keyboard::new(rate),
             transform: Transform::new(rate),
-            analysis: Analysis::default(),
+            analysis: Analysis::new(rate),
             tuned: Cycle::default(),
             anchor: Cycle::default(),
             room: Room::new(rate),
@@ -142,7 +143,7 @@ impl Engine {
         self.tuned.start(0.0);
         self.anchor.start(0.0);
         self.room.reset();
-        self.analysis = Analysis::default();
+        self.analysis = Analysis::new(self.timing.rate);
         self.pending.clear();
         self.frame = 0;
         self.position = 0;
@@ -165,11 +166,12 @@ impl Engine {
         let motion = analysis.inflection();
         self.target.live = if analysis.holding() { 0.0 } else { 1.0 };
         let hop = self.timing.hop;
+        let drive = self.mix.drive;
         let anchor = f32::from(self.sound.root);
-        let tuned = hz(analysis.corrected);
-        self.keyboard.prepare(&mut self.transform, source, &self.sound, motion, hop);
-        self.anchor.prepare(&mut self.transform, source, hz(anchor), hz(anchor - self.sound.formant), hop);
-        self.tuned.prepare(&mut self.transform, &analysis.source, tuned, tuned, hop);
+        let tuned = hz(analysis.tuned());
+        self.keyboard.prepare(&mut self.transform, source, &self.sound, motion, hop, drive);
+        self.anchor.prepare(&mut self.transform, source, hz(anchor), hz(anchor - self.sound.formant), hop, drive);
+        self.tuned.prepare(&mut self.transform, &analysis.source, tuned, tuned, hop, drive);
     }
 
     #[inline]
@@ -194,7 +196,7 @@ impl Engine {
         let mix = self.mix;
         let dry = self.input.stereo(self.timing.latency);
         let mono = 0.5 * (dry[0] + dry[1]);
-        let residual = self.analysis.unpitched(&self.input, mono, self.timing.latency as f32, blend);
+        let residual = self.analysis.breath.sample(&self.input, mono, self.timing.latency as f32, blend);
         let (keys, strength) = self.keyboard.sample(blend, mix.width);
         let layers = Layers {
             dry,

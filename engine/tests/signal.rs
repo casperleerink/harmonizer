@@ -1,6 +1,73 @@
 use harmony_engine::{Engine, Event, Key, Sound, hz};
 use std::f32::consts::TAU;
 
+fn harmonics<const N: usize>(samples: impl Iterator<Item = f32>, fundamental: f32) -> [f32; N] {
+    let mut bands = [[0.0; 2]; N];
+    let mut count = 0;
+    for (i, sample) in samples.enumerate() {
+        count += 1;
+        let phase = TAU * fundamental * i as f32 / 48_000.0;
+        for (k, band) in bands.iter_mut().enumerate() {
+            let (sin, cos) = (phase * (k + 1) as f32).sin_cos();
+            band[0] += sin * sample;
+            band[1] += cos * sample;
+        }
+    }
+    bands.map(|[x, y]| 2.0 * x.hypot(y) / count as f32)
+}
+
+#[test]
+fn drive_adds_harmonics_to_a_fifth_without_creating_a_bass_note() {
+    let mut engine = Engine::new(48_000.0).expect("valid sample rate");
+    engine.set_sound(Sound {
+        root: 57,
+        purity: 1.0,
+        resample: 1.0,
+        drive: 0.62,
+        direct: 0.0,
+        movement: 0.0,
+        width: 0.0,
+        breath: 0.0,
+        space: 0.0,
+        ..Sound::ENSEMBLE
+    });
+    for note in [57, 64] {
+        engine.event(Event::Press(Key { channel: 0, note }, 1.0));
+    }
+    let fifth = (0..28_800).map(|i| {
+        let voice = 0.26 * (TAU * 220.0 * i as f32 / 48_000.0).sin();
+        engine.process([voice; 2])[0]
+    });
+    let [a2, a3, e4, _, _, e5] = harmonics(fifth.skip(4_800), 110.0);
+    assert!(a3 > 0.1 && e4 > 0.1);
+    assert!(a2 < 0.001 * a3, "intermodulation at 110 Hz: {a2}");
+    assert!(e5 > 0.01, "missing third harmonic of A3");
+}
+
+#[test]
+fn pitch_ignores_a_brief_subharmonic_but_follows_a_sung_octave_drop() {
+    for strength in [0.2, 0.3, 0.4] {
+        let mut engine = Engine::new(48_000.0).expect("valid sample rate");
+        for i in 0..14_400 {
+            let phase = TAU * 72.0 * i as f32 / 48_000.0;
+            let upper = (2.0 * phase).sin();
+            let voice = match i {
+                4_800..6_000 => upper + strength * phase.sin(),
+                9_600.. => phase.sin() + 0.24 * upper,
+                _ => upper,
+            };
+            engine.process([0.1 * voice; 2]);
+            let expected = match i {
+                3_600..9_000 => 144.0,
+                12_000.. => 72.0,
+                _ => continue,
+            };
+            let pitch = engine.pitch().expect("continuous voicing");
+            assert!((pitch - expected).abs() < 0.04 * expected, "{pitch} Hz at sample {i}");
+        }
+    }
+}
+
 #[test]
 fn bypass_delays_both_channels_exactly_and_reset_discards_pending_audio() {
     for rate in [44_100, 48_000, 96_000] {
@@ -32,20 +99,12 @@ fn spectral_peak(resample: f32) -> usize {
     });
     engine.event(Event::Press(Key { channel: 0, note: 60 }, 1.0));
     let phase = TAU * hz(48.0) / 48_000.0;
-    let mut bands = [[0.0; 2]; 6];
-    for i in 0..16_000 {
+    let octave = (0..16_000).map(|i| {
         let at = i as f32 * phase;
         let voice = 0.065 * at.sin() + 0.2 * (5.0 * at).sin() + 0.04 * (6.0 * at).cos();
-        let sample = engine.process([voice; 2])[0];
-        if i >= 4_000 {
-            for (k, band) in bands.iter_mut().enumerate() {
-                let (sin, cos) = (2.0 * at * (k + 1) as f32).sin_cos();
-                band[0] += sin * sample;
-                band[1] += cos * sample;
-            }
-        }
-    }
-    let levels = bands.map(|[x, y]| x.hypot(y));
+        engine.process([voice; 2])[0]
+    });
+    let levels = harmonics::<6>(octave.skip(4_000), hz(60.0));
     1 + levels.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).expect("measured harmonics").0
 }
 

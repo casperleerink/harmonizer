@@ -3,13 +3,13 @@ members = ["engine", "plugin", "xtask"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 
 [workspace.dependencies]
 harmony-engine = { path = "engine" }
-rustfft = "6.4"
+realfft = "3.5"
 hound = "3.5"
 midly = { version = "0.5.3", default-features = false, features = ["std"] }
 nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3", "assert_process_allocs"] }
@@ -41,6 +41,7 @@ debug = 0
 
 [profile.dev.package]
 harmony-engine = { opt-level = 3 }
+realfft = { opt-level = 3 }
 rustfft = { opt-level = 3 }
 rune = { opt-level = 2 }
 

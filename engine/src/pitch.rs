@@ -20,10 +20,10 @@ pub(crate) struct Tracker {
     pairs: usize,
     focus: usize,
     recent_power: f32,
-    power: f32,
+    pub(super) power: f32,
     smoothing: f32,
     correlation: Box<[f32]>,
-    previous: Pitch,
+    contour: Contour,
     periodicity: f32,
 }
 
@@ -49,7 +49,7 @@ impl Tracker {
             power: 0.0,
             smoothing: 1.0 - (-1.0 / (0.0085 * sample_rate)).exp(),
             correlation: vec![0.0; lags].into(),
-            previous: Pitch::default(),
+            contour: Contour::default(),
             periodicity: 0.0,
         }
     }
@@ -61,7 +61,7 @@ impl Tracker {
         self.recent_power = 0.0;
         self.power = 0.0;
         self.countdown = 0;
-        self.previous = Pitch::default();
+        self.contour = Contour::default();
         self.periodicity = 0.0;
     }
 
@@ -88,9 +88,9 @@ impl Tracker {
         let power = dot(short, short) / short.len() as f32;
         self.recent_power = power.max((self.recent_power * 0.996).max(1e-8));
         if power < 1e-8 {
-            self.previous = Pitch::default();
+            self.contour = Contour::default();
             self.periodicity = 0.0;
-            return self.previous;
+            return Pitch::default();
         }
 
         let mut norm = 2.0 * power * self.focus as f32;
@@ -107,18 +107,59 @@ impl Tracker {
             *score =
                 2.0 * dot(&samples[start..n - lag], &samples[n - count..]) / norm.max(power * self.focus as f32 * 0.08);
         }
-        let mut pitch = detect(&self.correlation, self.rate, self.previous);
+        let mut pitch = detect(&self.correlation, self.rate, self.contour.current);
         let below_peak = 10.0 * (self.recent_power / power).log10();
         pitch.clarity -= 0.30 * ((below_peak - 13.0) / 16.0).clamp(0.0, 1.0);
         let high_band = 10.0 * (self.power.max(power) / power).log10();
         pitch.clarity -= 0.5 * ((high_band - 15.0) / 12.0).clamp(0.0, 1.0);
         pitch.clarity = pitch.clarity.max(0.0);
-        self.previous = pitch;
         let voiced = ((pitch.clarity - 0.72) * 7.0).clamp(0.0, 1.0);
         self.periodicity = crate::flush(self.periodicity + 0.035 * (voiced - self.periodicity));
         let uncertain = ((0.9 - pitch.clarity) * 5.0).clamp(0.0, 1.0);
         pitch.clarity = (pitch.clarity - uncertain * (0.38 - 1.7 * self.periodicity).max(0.0)).max(0.0);
-        pitch
+        let current = self.contour.current.hz;
+        let repeating = current > 0.0
+            && self.correlation.get((self.rate / current).round() as usize).is_some_and(|&value| value > 0.85);
+        self.contour.follow(pitch, repeating)
+    }
+}
+
+#[derive(Default)]
+struct Contour {
+    current: Pitch,
+    candidate: f32,
+    frames: u8,
+}
+
+impl Contour {
+    fn follow(&mut self, next: Pitch, repeating: bool) -> Pitch {
+        let current = &mut self.current;
+        if next.clarity < 0.45 || next.hz > HIGH {
+            current.clarity = (current.clarity - 0.24).max(0.0);
+            if current.clarity == 0.0 {
+                current.hz = 0.0;
+            }
+        } else if (next.hz - current.hz).abs() <= 0.13 * current.hz {
+            current.hz += 0.85 * (next.hz - current.hz);
+            current.clarity += 0.35 * (next.clarity - current.clarity);
+        } else {
+            if (next.hz - self.candidate).abs() > 0.09 * next.hz {
+                self.frames = 0;
+            }
+            self.candidate = next.hz;
+            self.frames += 1;
+            if repeating && next.hz < current.hz * 0.7 && self.frames <= 10 {
+                return *current;
+            }
+            let required = if current.clarity < 0.45 { 2 } else { 6 };
+            if self.frames < required {
+                current.clarity = (current.clarity - 0.08).max(0.0);
+                return *current;
+            }
+            *current = next;
+        }
+        self.frames = 0;
+        *current
     }
 }
 
@@ -135,9 +176,10 @@ fn detect(scores: &[f32], rate: f32, previous: Pitch) -> Pitch {
         let hz = rate / (lag as f32 + shift);
         let clarity = (middle + 0.25 * shift * (right - left)).min(1.0);
         let distance = (hz - previous.hz).abs() / hz;
-        let continuity = (1.0 - 5.0 * distance).max(0.0) * previous.clarity;
-        let score = clarity * (1.0 - 14.0 / hz) + 0.09 * continuity;
-        let resolves_overtone = clarity > 0.998 && pitch.clarity < 0.985;
+        let continuity = (1.0 - 2.5 * distance).max(0.0) * previous.clarity;
+        let improvement = ((clarity - pitch.clarity) * 30.0).clamp(0.0, 1.0);
+        let score = clarity * (1.0 - 14.0 / hz) + (0.085 + 0.075 * improvement) * continuity;
+        let resolves_overtone = clarity > 0.9975 && pitch.clarity < 0.985;
         if score > best + 0.065 || resolves_overtone {
             best = score;
             pitch = Pitch { hz, clarity };

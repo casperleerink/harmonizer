@@ -16,7 +16,7 @@ pub(super) struct Mix {
     keys: f32,
     anchor: f32,
     breath: f32,
-    drive: f32,
+    pub(super) drive: f32,
     pub(super) width: f32,
     space: f32,
     volume: f32,
@@ -61,7 +61,7 @@ impl Mix {
         let breath = residual * self.breath * consonants * (1.0 - 0.72 * self.direct);
         let lead = tuned * self.tuned + anchor * self.anchor;
         let air = room.air(breath) * self.width * (0.25 + 0.88 * self.drive);
-        let mut wet = keys.map(|sample| saturate(lead + sample * self.keys, self.drive) + breath);
+        let mut wet = keys.map(|sample| lead + sample * self.keys + breath);
         wet[0] += air;
         wet[1] -= air;
         let room = room.sample(wet);
@@ -71,13 +71,6 @@ impl Mix {
             flush(limited * (1.0 - bypass) + dry[i] * bypass)
         })
     }
-}
-
-#[inline]
-fn saturate(sample: f32, drive: f32) -> f32 {
-    let x = (sample * (1.0 + 14.0 * drive * drive)).clamp(-3.0, 3.0);
-    let rounded = x * (27.0 + x * x) / (27.0 + 9.0 * x * x);
-    sample + drive * (0.52 * rounded - sample)
 }
 
 #[inline]
