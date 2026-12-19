@@ -1,3 +1,3 @@
 [alias]
-xtask = "run --package xtask --release --"
+xtask = "run --locked --package xtask --release --"
 verify = "xtask verify"

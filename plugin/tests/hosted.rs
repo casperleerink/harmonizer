@@ -1,14 +1,37 @@
 use clack_extensions::{
-    latency::PluginLatency,
+    latency::{HostLatency, HostLatencyImpl, PluginLatency},
     params::{ParamInfoBuffer, PluginParams},
 };
 use clack_host::{
     events::event_types::{MidiEvent, ParamValueEvent},
     prelude::*,
 };
-use std::f32::consts::TAU;
+use std::{cell::Cell, f32::consts::TAU};
 
 const RATE: usize = 48_000;
+
+#[derive(Default)]
+struct Host {
+    latency_changed: Cell<bool>,
+}
+
+impl HostHandlers for Host {
+    type Shared<'a> = ();
+    type MainThread<'a> = Self;
+    type AudioProcessor<'a> = ();
+
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _: &()) {
+        builder.register::<HostLatency>();
+    }
+}
+
+impl MainThreadHandler<'_> for Host {}
+
+impl HostLatencyImpl for Host {
+    fn changed(&self) {
+        self.latency_changed.set(true);
+    }
+}
 
 fn amplitude(samples: &[f32], hz: f32) -> f32 {
     let mut sum = [0.0; 2];
@@ -30,7 +53,8 @@ fn a_chord_follows_the_sustain_pedal_then_a_frozen_vowel_can_be_replayed() {
     .unwrap();
     let host = HostInfo::new("Test", "", "", "").unwrap();
     let mut plugin =
-        PluginInstance::<()>::new(|()| (), |_| (), &entry, c"studio.simpletime.harmonizer", &host).unwrap();
+        PluginInstance::<Host>::new(|()| (), |_| Host::default(), &entry, c"studio.simpletime.harmonizer", &host)
+            .unwrap();
     {
         let mut handle = plugin.inactive_plugin_handle().unwrap();
         let params = handle.get_extension::<PluginParams>().unwrap();
@@ -47,7 +71,9 @@ fn a_chord_follows_the_sustain_pedal_then_a_frozen_vowel_can_be_replayed() {
     }
     let config =
         PluginAudioConfiguration { sample_rate: RATE as f64, min_frames_count: 1, max_frames_count: BLOCK as u32 };
-    let mut processor = plugin.activate(|_, _| (), config).unwrap().start_processing().unwrap();
+    let processor = plugin.activate(|_, _| (), config).unwrap();
+    assert!(plugin.access_handler(|host| host.latency_changed.get()));
+    let mut processor = processor.start_processing().unwrap();
     let handle = plugin.plugin_handle();
     assert!(handle.get_extension::<clack_extensions::gui::PluginGui>().is_none());
     let delay = handle.get_extension::<PluginLatency>().unwrap().get(&handle) as usize;

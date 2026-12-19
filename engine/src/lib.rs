@@ -37,10 +37,13 @@ struct Timing {
 }
 
 impl Timing {
-    fn new(rate: f32) -> Self {
+    fn new(rate: f32) -> Option<Self> {
+        if !(1_000.0..=768_000.0).contains(&rate) {
+            return None;
+        }
         let hop = (rate * 0.0015).round() as usize;
         let lookahead = (rate * 0.0085).round() as usize;
-        Self { rate, hop, lookahead, latency: lookahead + hop, smoothing: 1.0 - (-1.0 / (rate * 0.005)).exp() }
+        Some(Self { rate, hop, lookahead, latency: lookahead + hop, smoothing: 1.0 - (-1.0 / (rate * 0.005)).exp() })
     }
 }
 
@@ -65,11 +68,12 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn latency_at(rate: f32) -> Option<usize> {
+        Some(Timing::new(rate)?.latency)
+    }
+
     pub fn new(rate: f32) -> Option<Self> {
-        if !(1_000.0..=768_000.0).contains(&rate) {
-            return None;
-        }
-        let timing = Timing::new(rate);
+        let timing = Timing::new(rate)?;
         let sound = Sound::default();
         let mix = Mix::new(&sound, false);
         Some(Self {

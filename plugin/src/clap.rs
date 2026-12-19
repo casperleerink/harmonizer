@@ -1,4 +1,5 @@
 use crate::Harmonizer;
+use harmony_engine::Engine;
 use nice_plug::wrapper::{
     clap::{
         CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, PluginDescriptor, Wrapper, clap_host, clap_plugin,
@@ -56,7 +57,13 @@ extern "C" fn descriptor(_: *const clap_plugin_factory, index: u32) -> *const cl
 struct Instance {
     table: clap_plugin,
     host: *const clap_host,
-    original: *const clap_plugin,
+    wrapper: *const Wrapper<Harmonizer>,
+}
+
+impl Instance {
+    fn original(&self) -> &clap_plugin {
+        unsafe { &*(*self.wrapper).clap_plugin.as_ptr() }
+    }
 }
 
 unsafe extern "C" fn create(
@@ -69,8 +76,22 @@ unsafe extern "C" fn create(
     }
     let wrapper = Arc::into_raw(unsafe { Wrapper::<Harmonizer>::new(host) });
     let original = unsafe { (*wrapper).clap_plugin.as_ptr() };
-    let table = clap_plugin { get_extension: Some(extension), destroy: Some(destroy), ..unsafe { *original } };
-    Box::into_raw(Box::new(Instance { table, host, original })).cast()
+    let table = clap_plugin {
+        activate: Some(activate),
+        get_extension: Some(extension),
+        destroy: Some(destroy),
+        ..unsafe { *original }
+    };
+    Box::into_raw(Box::new(Instance { table, host, wrapper })).cast()
+}
+
+unsafe extern "C" fn activate(plugin: *const clap_plugin, rate: f64, min: u32, max: u32) -> bool {
+    let Some(delay) = Engine::latency_at(rate as f32) else { return false };
+    let instance = unsafe { &*plugin.cast::<Instance>() };
+    let Some(start) = instance.original().activate else { return false };
+    let wrapper = unsafe { &*instance.wrapper };
+    wrapper.set_latency_samples(delay as u32);
+    unsafe { start(instance.original(), rate, min, max) }
 }
 
 unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
@@ -78,19 +99,24 @@ unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) ->
         return ptr::null();
     }
     let instance = unsafe { &*plugin.cast::<Instance>() };
-    if unsafe { CStr::from_ptr(id) } == c"clap.gui" {
+    let name = unsafe { CStr::from_ptr(id) };
+    if name == c"clap.render" {
+        return ptr::null();
+    }
+    if name == c"clap.gui" {
         let host = unsafe { &*instance.host };
         if host.get_extension.is_none_or(|get| unsafe { get(host, id) }.is_null()) {
             return ptr::null();
         }
     }
-    let get = unsafe { (*instance.original).get_extension };
-    get.map_or(ptr::null(), |get| unsafe { get(instance.original, id) })
+    let original = instance.original();
+    original.get_extension.map_or(ptr::null(), |get| unsafe { get(original, id) })
 }
 
 unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
     let instance = unsafe { Box::from_raw(plugin.cast_mut().cast::<Instance>()) };
-    if let Some(release) = unsafe { (*instance.original).destroy } {
-        unsafe { release(instance.original) };
+    let original = instance.original();
+    if let Some(release) = original.destroy {
+        unsafe { release(original) };
     }
 }
