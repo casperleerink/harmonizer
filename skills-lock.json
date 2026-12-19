@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "simple-time-components": {
+      "commit": "ce00f233432060f45293e3fda66c56d3b8e9fe33",
+      "computedHash": "f44b3e2ae0d746fd6dccf628a8aa89a149736b2f727cea7bfea212f25bc010cd",
+      "skillPath": "skills/simple-time-components/SKILL.md",
+      "source": "casperleerink/simple-time",
+      "sourceType": "github"
+    },
+    "simple-time-foundations": {
+      "commit": "ce00f233432060f45293e3fda66c56d3b8e9fe33",
+      "computedHash": "537b26895428490934c3871874230f8d88cb545efb4001436d0086c94b2281f8",
+      "skillPath": "skills/simple-time-foundations/SKILL.md",
+      "source": "casperleerink/simple-time",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
