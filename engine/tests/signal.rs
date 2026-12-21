@@ -16,29 +16,60 @@ fn harmonics<const N: usize>(samples: impl Iterator<Item = f32>, fundamental: f3
     bands.map(|[x, y]| 2.0 * x.hypot(y) / count as f32)
 }
 
+const KEYS: Sound = Sound {
+    root: 57,
+    resample: 1.0,
+    direct: 0.0,
+    movement: 0.0,
+    width: 1.0,
+    breath: 0.0,
+    space: 0.0,
+    ..Sound::ENSEMBLE
+};
+
+fn chord(sound: Sound, notes: &[u8], velocity: u8) -> impl Iterator<Item = [f32; 2]> {
+    let mut engine = Engine::new(48_000.0).expect("valid sample rate");
+    engine.set_sound(sound);
+    for &note in notes {
+        engine.event(Event::Press(Key { channel: 0, note }, f32::from(velocity) / 127.0));
+    }
+    (0..24_000)
+        .map(move |i| {
+            let voice = 0.26 * (TAU * 220.0 * i as f32 / 48_000.0).sin();
+            engine.process([voice; 2])
+        })
+        .skip(4_800)
+}
+
+#[test]
+fn chords_respond_to_touch_without_getting_louder_with_every_key() {
+    let energy = |notes: &[u8], velocity| chord(KEYS, notes, velocity).map(|[l, r]| (l + r).powi(2)).sum::<f32>();
+    let notes = [45, 52, 57, 61];
+    let soft = energy(&notes, 40);
+    let loud = energy(&notes, 110);
+    let single = energy(&[57], 110);
+    assert!(loud > 2.0 * soft, "soft {soft}, loud {loud}");
+    assert!(energy(&notes, 127) > 1.05 * loud, "no headroom for accents");
+    assert!(loud < 1.5 * single, "chord {loud}, single {single}");
+}
+
+#[test]
+fn reversing_a_chord_keeps_the_bass_centered_and_treble_wide() {
+    for notes in [[33, 69], [69, 33]] {
+        let frames: Vec<_> = chord(KEYS, &notes, 100).collect();
+        let mid = harmonics::<8>(frames.iter().map(|[l, r]| l + r), 55.0);
+        let side = harmonics::<8>(frames.iter().map(|[l, r]| l - r), 55.0);
+        assert!(mid[0] > 0.05 && mid[7] > 0.05);
+        assert!(side[0] < 0.2 * mid[0], "bass side/mid {}", side[0] / mid[0]);
+        assert!(side[7] > 0.7 * mid[7], "treble side/mid {}", side[7] / mid[7]);
+    }
+}
+
 #[test]
 fn drive_adds_harmonics_to_a_fifth_without_creating_a_bass_note() {
-    let mut engine = Engine::new(48_000.0).expect("valid sample rate");
-    engine.set_sound(Sound {
-        root: 57,
-        purity: 1.0,
-        resample: 1.0,
-        drive: 0.62,
-        direct: 0.0,
-        movement: 0.0,
-        width: 0.0,
-        breath: 0.0,
-        space: 0.0,
-        ..Sound::ENSEMBLE
-    });
-    for note in [57, 64] {
-        engine.event(Event::Press(Key { channel: 0, note }, 1.0));
-    }
-    let fifth = (0..28_800).map(|i| {
-        let voice = 0.26 * (TAU * 220.0 * i as f32 / 48_000.0).sin();
-        engine.process([voice; 2])[0]
-    });
-    let [a2, a3, e4, _, _, e5] = harmonics(fifth.skip(4_800), 110.0);
+    let sound = Sound { purity: 1.0, drive: 0.62, width: 0.0, ..KEYS };
+    let fifth = chord(sound, &[57, 64], 127);
+    let [a2, a3, e4, _, _, e5] = harmonics(fifth.map(|frame| frame[0]), 110.0);
     assert!(a3 > 0.1 && e4 > 0.1);
     assert!(a2 < 0.001 * a3, "intermodulation at 110 Hz: {a2}");
     assert!(e5 > 0.01, "missing third harmonic of A3");

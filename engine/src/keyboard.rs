@@ -4,8 +4,10 @@ use crate::{
 };
 
 pub const POLYPHONY: usize = 16;
-const STAGGER: usize = 12;
 pub const VIRTUAL_CHANNEL: u8 = 16;
+const STAGGER: usize = 12;
+const TOUCH_KNEE: f32 = 0.05;
+const BASS_HZ: f32 = 134.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
@@ -84,6 +86,22 @@ impl Voice {
         }
     }
 
+    #[inline]
+    fn advance(&mut self, attack: f32, decay: f32) -> bool {
+        match self.gate {
+            Gate::Silent => return false,
+            Gate::Down | Gate::Sustained => self.level += attack * (self.velocity - self.level),
+            Gate::Release => {
+                self.level *= decay;
+                if self.level < 0.0001 {
+                    self.gate = Gate::Silent;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn priority(&self, key: Key, glide: bool) -> (u8, u8, u64) {
         let distance = self.key.note.abs_diff(key.note);
         let rank = match self.gate {
@@ -107,6 +125,8 @@ pub(crate) struct Keyboard {
     attack: f32,
     decay: f32,
     normalize: f32,
+    side_bass: [f32; 2],
+    crossover: f32,
     rate: f32,
 }
 
@@ -121,6 +141,8 @@ impl Keyboard {
             attack: 1.0 - (-1.0 / (0.002 * rate)).exp(),
             decay: 0.0,
             normalize: 1.0,
+            side_bass: [0.0; 2],
+            crossover: 1.0 - (-std::f32::consts::TAU * BASS_HZ / rate).exp(),
             rate,
         }
     }
@@ -134,6 +156,7 @@ impl Keyboard {
         self.channels = Default::default();
         self.serial = 0;
         self.normalize = 1.0;
+        self.side_bass = [0.0; 2];
     }
 
     pub(crate) fn notes(&self) -> impl Iterator<Item = (Key, bool)> + '_ {
@@ -317,28 +340,30 @@ impl Keyboard {
     #[inline]
     pub(crate) fn sample(&mut self, blend: f32, width: f32) -> ([f32; 2], f32) {
         let mut power = 0.0;
-        let mut mix = [0.0; 2];
+        let mut density = 0.0;
+        let mut mid = 0.0;
+        let mut side = 0.0;
         for voice in &mut self.voices {
-            match voice.gate {
-                Gate::Silent => continue,
-                Gate::Down | Gate::Sustained => voice.level += self.attack * (voice.velocity - voice.level),
-                Gate::Release => {
-                    voice.level *= self.decay;
-                    if voice.level < 0.0001 {
-                        voice.gate = Gate::Silent;
-                        continue;
-                    }
-                }
+            if !voice.advance(self.attack, self.decay) {
+                continue;
             }
-            power += voice.level * voice.level;
+            let energy = voice.level * voice.level;
+            power += energy;
+            density += energy / (energy + TOUCH_KNEE * (1.0 - energy));
             let signal = voice.level * voice.cycle.sample(blend);
-            let pan = voice.pan * width;
-            mix[0] += signal * (1.0 - pan);
-            mix[1] += signal * (1.0 + pan);
+            mid += signal;
+            side += signal * voice.pan;
         }
-        let level = power.sqrt();
-        self.normalize += self.attack * (1.0 / level.max(1.0) - self.normalize);
-        (mix.map(|sample| sample * self.normalize), level.min(1.0))
+        let gain = density.max(1.0).sqrt().recip();
+        self.normalize += self.attack * (gain - self.normalize);
+        mid *= self.normalize;
+        side *= self.normalize;
+        for bass in &mut self.side_bass {
+            *bass = crate::flush(*bass + self.crossover * (side - *bass));
+            side -= *bass;
+        }
+        side *= width;
+        ([mid - side, mid + side], (power.sqrt() * self.normalize).min(1.0))
     }
 }
 
