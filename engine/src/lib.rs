@@ -196,8 +196,8 @@ impl Engine {
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let frames = left.len().min(right.len());
         let (left, right) = (&mut left[..frames], &mut right[..frames]);
-        let peak = |sides: [&[f32]; 2]| sides.into_iter().flatten().fold(0.0_f32, |peak, x| peak.max(x.abs()));
-        let silent = peak([left, right]) == 0.0 && self.pending.is_empty();
+        let within = |limit: f32, sides: [&[f32]; 2]| sides.into_iter().flatten().all(|x| x.abs() <= limit);
+        let silent = self.pending.is_empty() && within(0.0, [left, right]);
         if silent && self.quiet > self.timing.rest() {
             self.mix = self.target;
             self.bypass_mix = f32::from(self.bypass);
@@ -216,7 +216,7 @@ impl Engine {
             self.render(&mut left[done..next], &mut right[done..next]);
             done = next;
         }
-        let resting = silent && !self.frozen() && self.keyboard.settled() && peak([left, right]) < 1e-7;
+        let resting = silent && !self.frozen() && self.keyboard.settled() && within(1e-7, [left, right]);
         self.quiet = if resting { self.quiet + frames } else { 0 };
     }
 

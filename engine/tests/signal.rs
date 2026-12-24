@@ -157,6 +157,15 @@ fn bypass_delays_both_channels_exactly_after_a_reset_or_a_long_rest() {
     }
 }
 
+#[test]
+fn a_resting_engine_does_not_pass_invalid_samples_through() {
+    let mut engine = Engine::new(48_000.0).unwrap();
+    render(&mut engine, 48_000, |_| 0.0);
+    let (mut left, mut right) = ([f32::NAN; 64], [f32::NAN; 64]);
+    engine.process(&mut left, &mut right);
+    assert_eq!((left, right), ([0.0; 64], [0.0; 64]));
+}
+
 fn spectral_peak(resample: f32) -> usize {
     let mut engine = Engine::new(48_000.0).expect("valid sample rate");
     engine.set_sound(Sound {
