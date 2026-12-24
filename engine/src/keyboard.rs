@@ -92,16 +92,6 @@ impl Voice {
         !matches!(self.gate, Gate::Silent)
     }
 
-    fn settled(&self) -> bool {
-        match self.gate {
-            Gate::Silent => true,
-            Gate::Release => false,
-            Gate::Down | Gate::Sustained => {
-                (self.level - self.velocity).abs() < 1e-3 && (self.pitch - f32::from(self.key.note)).abs() < 1e-2
-            }
-        }
-    }
-
     fn envelope(&mut self, attack: &Block, release: &Block, frames: usize) -> Block {
         let (goal, curve) = if matches!(self.gate, Gate::Release) { (0.0, release) } else { (self.velocity, attack) };
         let distance = self.level - goal;
@@ -306,7 +296,7 @@ impl Keyboard {
         drive: f32,
     ) {
         self.cursor = (self.cursor + 1) % STAGGER;
-        self.frames[self.cursor].clone_from(source);
+        self.frames[self.cursor].copy_voiced(source);
         let mut balance = 0.0;
         let mut count = 0;
         for voice in &self.voices {
@@ -356,8 +346,8 @@ impl Keyboard {
         }
     }
 
-    pub(crate) fn settled(&self) -> bool {
-        self.side_bass == [0.0; 2] && self.voices.iter().all(Voice::settled)
+    pub(crate) fn sounding(&self) -> bool {
+        self.voices.iter().any(|voice| voice.sounding() && voice.cycle.sounding())
     }
 
     pub(crate) fn render(

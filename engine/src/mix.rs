@@ -16,6 +16,12 @@ pub(super) struct Layers {
     echo: [Block; 2],
 }
 
+impl Layers {
+    pub(super) fn faded(&self, frames: usize) -> bool {
+        self.echo.iter().flat_map(|side| side.samples(frames)).all(|sample| sample.abs() < 1e-7)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Mix<T = f32> {
     direct: T,
@@ -109,7 +115,7 @@ impl Mix<Ramp> {
                 let dry = Lanes::from_array(*dry);
                 let wet = wet.lanes(frames)[chunk] + echo.lanes(frames)[chunk] * self.space.lanes(chunk);
                 let mixed = (dry * self.direct.lanes(chunk) + wet) * self.volume.lanes(chunk);
-                let bypass = bypass.lanes(chunk);
+                let bypass = bypass.lanes(chunk).fast_clamp(Lanes::ZERO, Lanes::ONE);
                 (protect(mixed) * (Lanes::ONE - bypass) + dry * bypass).to_array()
             };
             for (chunk, (out, dry)) in out.iter_mut().zip(dry).enumerate() {

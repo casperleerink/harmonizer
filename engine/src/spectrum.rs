@@ -246,6 +246,14 @@ impl Spectrum {
         Complex::new(self.partials[k][0], self.partials[k][1])
     }
 
+    pub(crate) fn copy_voiced(&mut self, source: &Self) {
+        if source.voiced > 0.0 {
+            self.clone_from(source);
+        } else {
+            self.voiced = 0.0;
+        }
+    }
+
     pub(crate) fn approach(&mut self, live: &Self, weight: f32) {
         self.voiced += weight * (live.voiced - self.voiced);
         if live.voiced == 0.0 {
@@ -417,6 +425,10 @@ impl Cycle {
         self.glide = 0.0;
     }
 
+    pub(crate) fn sounding(&self) -> bool {
+        self.level > 0.0
+    }
+
     fn silence(&mut self) {
         self.next.size = 0;
         self.chunks = 0;
@@ -432,7 +444,9 @@ impl Cycle {
         hop: usize,
         drive: f32,
     ) {
-        std::mem::swap(&mut self.previous, &mut self.next);
+        if self.previous.size > 0 || self.next.size > 0 {
+            std::mem::swap(&mut self.previous, &mut self.next);
+        }
         let increment = hz / transform.rate;
         if self.level == 0.0 {
             self.increment = increment;

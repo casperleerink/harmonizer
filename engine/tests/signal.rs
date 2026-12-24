@@ -77,6 +77,35 @@ fn the_host_buffer_size_does_not_change_the_performance() {
 }
 
 #[test]
+fn resting_in_silence_sounds_the_same_as_staying_awake() {
+    let press = |note| Event::Press(Key { channel: 0, note }, 0.8);
+    let perform = |silence: f32, size: usize| {
+        let mut engine = Engine::new(48_000.0).expect("valid sample rate");
+        engine.set_sound(Sound { space: 0.8, ..Sound::ENSEMBLE });
+        engine.event(0, press(57));
+        let play = |engine: &mut Engine, frames: usize, voice: &dyn Fn(usize) -> f32| {
+            let starts = (0..frames).step_by(size);
+            starts
+                .flat_map(|at| render(engine, size.min(frames - at), |i| voice(at + i))[0].clone())
+                .collect::<Vec<_>>()
+        };
+        play(&mut engine, 24_000, &sine(0.8, 220.0));
+        engine.set_bypass(true);
+        play(&mut engine, 240_011, &|_| silence);
+        engine.set_bypass(false);
+        engine.event(0, press(64));
+        let mut output = play(&mut engine, 4_800, &|_| silence);
+        output.extend(play(&mut engine, 24_000, &sine(0.01, 220.0)));
+        output
+    };
+    let awake = perform(1e-12, 64);
+    for size in [64, 500] {
+        let difference = awake.iter().zip(perform(0.0, size)).fold(0.0_f32, |worst, (a, b)| worst.max((a - b).abs()));
+        assert!(difference < 1e-5, "outputs differ by {difference} with {size} samples");
+    }
+}
+
+#[test]
 fn chords_respond_to_touch_without_getting_louder_with_every_key() {
     let energy = |notes: &[u8], velocity| chord(KEYS, notes, velocity).map(|[l, r]| (l + r).powi(2)).sum::<f32>();
     let notes = [45, 52, 57, 61];
