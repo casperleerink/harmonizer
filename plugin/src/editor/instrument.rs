@@ -9,8 +9,8 @@ use crate::{
     params::note_name,
 };
 use harmony_engine::{POLYPHONY, midi};
-use rune::{Cursor, El, LineCap, Shape, Tx, canvas, col, el, row};
-use std::sync::atomic::Ordering::Relaxed;
+use rune::{Align, Color, Cursor, El, LineCap, Live, LiveText, Shape, Tx, canvas, col, el, row};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const WIDTH: f32 = SIZE.width as f32 - 2.0 * (gap::SM + gap::MD);
 const OCTAVES: u8 = 5;
@@ -20,8 +20,8 @@ const KEY_HEIGHT: f32 = 60.0;
 const STRINGS: f32 = 114.0;
 const FLOOR: f32 = -60.0;
 const CEILING: f32 = 6.0;
+const METER: [f32; 2] = [176.0, 4.0];
 
-#[derive(Clone, Copy, PartialEq)]
 struct Level {
     db: f32,
     peak: f32,
@@ -50,31 +50,129 @@ impl Level {
     }
 }
 
+struct Mark {
+    rect: Live<[f32; 4]>,
+    color: Live<Color>,
+}
+
+impl Default for Mark {
+    fn default() -> Self {
+        Self { rect: Live::new([0.0; 4]), color: Live::new(Tone::Sound.color()) }
+    }
+}
+
+impl Mark {
+    fn place(&self, x: f32, width: f32, db: f32) {
+        let tone = if db >= 0.0 {
+            Tone::Danger
+        } else if db >= -12.0 {
+            Tone::Hot
+        } else {
+            Tone::Sound
+        };
+        let [x, width] = [x, width].map(|length| (2.0 * length).round() / 2.0);
+        self.rect.set([x, 0.0, width, METER[1]]);
+        self.color.set(tone.color());
+    }
+
+    fn view(&self) -> El {
+        el().absolute(0.0, 0.0).size(0.0, 0.0).live_fill(&self.color).live_rect(&self.rect)
+    }
+}
+
+#[derive(Default)]
+struct Strip {
+    level: Level,
+    bar: Mark,
+    peak: Mark,
+}
+
+struct Meter<const N: usize> {
+    strips: [Strip; N],
+    label: LiveText,
+}
+
+impl<const N: usize> Default for Meter<N> {
+    fn default() -> Self {
+        Self { strips: std::array::from_fn(|_| Strip::default()), label: LiveText::new("") }
+    }
+}
+
+impl<const N: usize> Meter<N> {
+    fn read(&mut self, peaks: &[AtomicU32; N], dt: f32) {
+        let width = |db| METER[0] * (db - FLOOR) / (CEILING - FLOOR);
+        let mut loudest = FLOOR;
+        for (Strip { level, bar, peak }, latest) in self.strips.iter_mut().zip(peaks) {
+            level.feed(f32::from_bits(latest.swap(0, Relaxed)), dt);
+            bar.place(0.0, width(level.db), level.db);
+            let tick = if level.peak > FLOOR { 2.0 } else { 0.0 };
+            peak.place((width(level.peak) - tick).max(0.0), tick, level.peak);
+            loudest = loudest.max(level.peak);
+        }
+        self.label.set(if loudest <= FLOOR { "−∞ dB".to_owned() } else { format!("{loudest:.1} dB") });
+    }
+
+    fn view(&self, name: &str) -> El {
+        let label = words("−00.0 dB", NOTE).align(Align::End).live_text(&self.label);
+        let title = row().w_full().center_y().justify_between().child(words(name, VALUE)).child(label);
+        let bars = self.strips.iter().map(|Strip { bar, peak, .. }| {
+            el().size(METER[0], METER[1]).fill(Tone::Border.color()).child(bar.view()).child(peak.view())
+        });
+        col().w(METER[0]).gap(gap::SM).child(title).child(col().gap(2.0).children(bars))
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq)]
-pub(super) struct Display {
-    levels: [Level; 3],
-    pitch: f32,
+struct Notes {
     held: [u64; 2],
     sustained: [u64; 2],
     latched: u64,
     frozen: bool,
+    voiced: bool,
+}
+
+pub(super) struct Display {
+    input: Meter<1>,
+    output: Meter<2>,
+    note: LiveText,
+    cents: LiveText,
+    notes: Notes,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            input: Meter::default(),
+            output: Meter::default(),
+            note: LiveText::new(""),
+            cents: LiveText::new(""),
+            notes: Notes::default(),
+        }
+    }
 }
 
 impl Display {
     pub(super) fn read(&mut self, monitor: &Monitor, dt: f32) -> bool {
-        let before = *self;
-        let inputs = [&monitor.input, &monitor.output[0], &monitor.output[1]];
-        for (level, peak) in self.levels.iter_mut().zip(inputs) {
-            level.feed(f32::from_bits(peak.swap(0, Relaxed)), dt);
+        self.input.read(&monitor.input, dt);
+        self.output.read(&monitor.output, dt);
+        let hz = f32::from_bits(monitor.pitch.load(Relaxed));
+        if hz > 0.0 {
+            let pitch = midi(hz);
+            self.note.set(note_name(pitch.round() as u8));
+            self.cents.set(format!("{:+} ct", (100.0 * (pitch - pitch.round())).round() as i32));
         }
-        self.held = monitor.held.each_ref().map(|word| word.load(Relaxed));
-        self.sustained = monitor.sustained.each_ref().map(|word| word.load(Relaxed));
-        self.latched = monitor.latched.load(Relaxed);
-        self.frozen = monitor.frozen.load(Relaxed);
-        self.pitch = f32::from_bits(monitor.pitch.load(Relaxed));
-        *self != before
+        let notes = Notes {
+            held: monitor.held.each_ref().map(|word| word.load(Relaxed)),
+            sustained: monitor.sustained.each_ref().map(|word| word.load(Relaxed)),
+            latched: monitor.latched.load(Relaxed),
+            frozen: monitor.frozen.load(Relaxed),
+            voiced: hz > 0.0,
+        };
+        std::mem::replace(&mut self.notes, notes) != notes
     }
+}
 
+impl Notes {
     fn active(&self, note: u8) -> bool {
         self.held[usize::from(note / 64)] & (1 << (note % 64)) != 0
             || (LOW_KEY..LOW_KEY + KEYS).contains(&note) && self.latched & (1 << (note - LOW_KEY)) != 0
@@ -85,47 +183,24 @@ impl Display {
     }
 }
 
-fn meter(name: &str, levels: &[Level]) -> El {
-    const WIDTH: f32 = 176.0;
-    let color = |db| {
-        if db >= 0.0 {
-            Tone::Danger
-        } else if db >= -12.0 {
-            Tone::Hot
-        } else {
-            Tone::Sound
-        }
-    };
-    let width = |db| WIDTH * (db - FLOOR) / (CEILING - FLOOR);
-    let db = levels.iter().map(|level| level.peak).fold(FLOOR, f32::max);
-    let label = if db <= FLOOR { "−∞ dB".to_owned() } else { format!("{db:.1} dB") };
-    let title = row().w_full().center_y().justify_between().child(words(name, VALUE)).child(words(label, NOTE));
-    let bars = levels.iter().map(|level| {
-        let bar = el().size(width(level.db), 4.0).fill(color(level.db).color());
-        let peak = (level.peak > FLOOR).then(|| {
-            el().absolute((width(level.peak) - 2.0).max(0.0), 0.0).size(2.0, 4.0).fill(color(level.peak).color())
-        });
-        el().size(WIDTH, 4.0).fill(Tone::Border.color()).child(bar).children(peak)
-    });
-    col().w(WIDTH).gap(gap::SM).child(title).child(col().gap(2.0).children(bars))
-}
-
 fn pitch(window: &Window) -> El {
-    let display = &window.display;
-    let (note, detail) = if window.settings.bypass {
-        ("Bypassed".to_owned(), None)
-    } else if display.frozen {
-        ("Frozen".to_owned(), None)
+    let Display { note, cents, notes, .. } = &window.display;
+    let status = if window.settings.bypass {
+        "Bypassed"
+    } else if notes.frozen {
+        "Frozen"
     } else if window.settings.freeze {
-        ("Listening".to_owned(), None)
-    } else if display.pitch > 0.0 {
-        let pitch = midi(display.pitch);
-        let cents = (100.0 * (pitch - pitch.round())).round() as i32;
-        (note_name(pitch.round() as u8), Some(format!("{cents:+} ct")))
+        "Listening"
+    } else if notes.voiced {
+        return row()
+            .center_y()
+            .gap(gap::SM)
+            .child(words("G♯0", DISPLAY).align(Align::End).live_text(note))
+            .child(words("+00 ct", CAPTION).live_text(cents));
     } else {
-        ("—".to_owned(), None)
+        "—"
     };
-    row().center_y().gap(gap::SM).child(words(note, DISPLAY)).children(detail.map(|s| words(s, CAPTION)))
+    words(status, DISPLAY)
 }
 
 fn key_position(index: u8) -> (f32, bool) {
@@ -135,13 +210,13 @@ fn key_position(index: u8) -> (f32, bool) {
     (KEY_WIDTH * (octave * 7.0 + offset), matches!(index % 12, 1 | 3 | 6 | 8 | 10))
 }
 
-fn key(display: &Display, index: u8) -> El {
+fn key(notes: Notes, index: u8) -> El {
     let (x, black) = key_position(index);
     let note = LOW_KEY + index;
     let width = if black { KEY_WIDTH * 0.64 } else { KEY_WIDTH - 1.5 };
     let height = if black { KEY_HEIGHT * 0.59 } else { KEY_HEIGHT };
-    let on = display.active(note);
-    let held = display.sustained(note);
+    let on = notes.active(note);
+    let held = notes.sustained(note);
     let fill = if on {
         Tone::Ink
     } else if held {
@@ -177,21 +252,21 @@ fn key(display: &Display, index: u8) -> El {
     pressed(key, move |window: &mut Window, _| {
         let latched = &window.panel.monitor.latched;
         let bit = 1 << index;
-        let notes = latched.load(Relaxed);
-        if notes & bit != 0 || notes.count_ones() < POLYPHONY as u32 {
+        let now = latched.load(Relaxed);
+        if now & bit != 0 || now.count_ones() < POLYPHONY as u32 {
             latched.fetch_xor(bit, Relaxed);
         }
     })
 }
 
-fn strings(display: &Display) -> El {
+fn strings(notes: Notes) -> El {
     let mut base = Shape::new();
     let mut live = Shape::new();
     let middle = WIDTH / 2.0;
     for index in 0..KEYS {
         let (end, black) = key_position(index);
-        let on = display.active(LOW_KEY + index);
-        let held = display.sustained(LOW_KEY + index);
+        let on = notes.active(LOW_KEY + index);
+        let held = notes.sustained(LOW_KEY + index);
         let points = (0..=52)
             .map(|i| {
                 let t = i as f32 / 52.0;
@@ -217,7 +292,7 @@ fn strings(display: &Display) -> El {
         .absolute(middle - 4.0, 1.0)
         .size(8.0, 8.0)
         .radius(radius::FULL)
-        .fill(if display.pitch > 0.0 || display.frozen { Tone::Ink.color() } else { Tone::TextMuted.color() });
+        .fill(if notes.voiced || notes.frozen { Tone::Ink.color() } else { Tone::TextMuted.color() });
     el().size(WIDTH, STRINGS)
         .child(canvas(base).size(WIDTH, STRINGS))
         .child(canvas(live).size(WIDTH, STRINGS).absolute(0.0, 0.0))
@@ -225,19 +300,19 @@ fn strings(display: &Display) -> El {
 }
 
 pub(super) fn view(window: &Window) -> El {
-    let d = &window.display;
+    let Display { input, output, notes, .. } = &window.display;
     let meters = row()
         .w_full()
         .h(36.0)
         .justify_between()
         .items_center()
-        .child(meter("Input", &d.levels[..1]))
+        .child(input.view("Input"))
         .child(pitch(window))
-        .child(meter("Output", &d.levels[1..]));
+        .child(output.view("Output"));
     let keys = [false, true]
         .into_iter()
         .flat_map(|black| (0..KEYS).filter(move |i| key_position(*i).1 == black))
-        .map(|i| key(d, i));
+        .map(|i| key(*notes, i));
     let keyboard = el().key("keyboard").size(WIDTH, KEY_HEIGHT).children(keys);
     col()
         .w_full()
@@ -248,20 +323,20 @@ pub(super) fn view(window: &Window) -> El {
         .fill(Tone::Well.color())
         .radius(radius::LG)
         .child(meters)
-        .child(strings(d))
+        .child(strings(*notes))
         .child(keyboard)
 }
 
 pub(super) fn held_notes(window: &Window) -> El {
-    let display = &window.display;
-    let notes =
-        (0..128).filter(|note| display.active(*note) || display.sustained(*note)).map(note_name).collect::<Vec<_>>();
-    let text = match notes.as_slice() {
+    let notes = window.display.notes;
+    let names =
+        (0..128).filter(|note| notes.active(*note) || notes.sustained(*note)).map(note_name).collect::<Vec<_>>();
+    let text = match names.as_slice() {
         [] => "No notes".to_string(),
-        [first, .., last] if notes.len() > 10 => format!("{} notes  ·  {first} – {last}", notes.len()),
-        _ => notes.join("  "),
+        [first, .., last] if names.len() > 10 => format!("{} notes  ·  {first} – {last}", names.len()),
+        _ => names.join("  "),
     };
-    let clear = (display.latched != 0).then(|| {
+    let clear = (notes.latched != 0).then(|| {
         let clear = button("clear", "Clear", Variant::Ghost, Size::Sm, |w: &mut Window, _: &mut Tx| {
             w.panel.monitor.latched.store(0, Relaxed);
         });

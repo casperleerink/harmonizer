@@ -3,6 +3,8 @@ use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use std::{env, error::Error, fs, time::Instant};
 
+const CHUNK: usize = 512;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn performance(path: &str, rate: u32) -> Result<Vec<(usize, Event)>> {
@@ -104,9 +106,14 @@ fn main() -> Result<()> {
             reader.samples::<i32>().map(|s| s.map(|s| s as f32 / scale)).collect::<std::result::Result<_, _>>()?
         }
     };
-    let input = samples.chunks_exact(usize::from(spec.channels)).map(|frame| [frame[0], frame[frame.len() - 1]]);
+    let voice = samples.chunks_exact(usize::from(spec.channels));
     let latency = engine.latency();
-    let frames = input.len().max(duration).checked_add(engine.tail_samples() as usize).ok_or("Performance too long")?;
+    let frames = voice.len().max(duration).checked_add(engine.tail_samples() as usize).ok_or("Performance too long")?;
+    let mut sides = [0, spec.channels - 1].map(|side| {
+        let mut samples: Vec<_> = voice.clone().map(|frame| frame[usize::from(side)]).collect();
+        samples.resize(frames, 0.0);
+        samples
+    });
     if frames - latency > (u32::MAX as usize - 128) / 8 {
         return Err("Performance exceeds the WAV file size limit".into());
     }
@@ -114,24 +121,23 @@ fn main() -> Result<()> {
         &path,
         WavSpec { sample_rate: rate, channels: 2, bits_per_sample: 32, sample_format: SampleFormat::Float },
     )?;
-    let mut peak = 0.0_f32;
     let start = Instant::now();
-    for (index, frame) in input.chain(std::iter::repeat([0.0; 2])).take(frames).enumerate() {
-        while events.peek().is_some_and(|(sample, _)| *sample <= index) {
-            if let Some((_, event)) = events.next() {
-                engine.event(event);
-            }
+    let [left, right] = &mut sides;
+    for (chunk, (left, right)) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)).enumerate() {
+        while let Some((sample, event)) = events.next_if(|(sample, _)| *sample < (chunk + 1) * CHUNK) {
+            engine.event(sample - chunk * CHUNK, event);
         }
-        let frame = engine.process(frame);
-        if index >= latency {
-            for sample in frame {
-                peak = peak.max(sample.abs());
-                writer.write_sample(sample)?;
-            }
-        }
+        engine.process(left, right);
     }
     let seconds = (frames - latency) as f64 / f64::from(rate);
     let elapsed = start.elapsed().as_secs_f64();
+    let mut peak = 0.0_f32;
+    for (left, right) in left.iter().zip(right).skip(latency) {
+        for sample in [*left, *right] {
+            peak = peak.max(sample.abs());
+            writer.write_sample(sample)?;
+        }
+    }
     writer.finalize()?;
     println!(
         "{path} · {seconds:.1} s · {:.1} dB peak · {latency} samples · {:.1}× real time",

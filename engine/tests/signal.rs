@@ -27,18 +27,53 @@ const KEYS: Sound = Sound {
     ..Sound::ENSEMBLE
 };
 
+fn render(engine: &mut Engine, frames: usize, voice: impl Fn(usize) -> f32) -> [Vec<f32>; 2] {
+    let mut left: Vec<_> = (0..frames).map(voice).collect();
+    let mut right = left.clone();
+    engine.process(&mut left, &mut right);
+    [left, right]
+}
+
+fn sine(level: f32, hz: f32) -> impl Fn(usize) -> f32 {
+    move |i| level * (TAU * hz * i as f32 / 48_000.0).sin()
+}
+
 fn chord(sound: Sound, notes: &[u8], velocity: u8) -> impl Iterator<Item = [f32; 2]> {
     let mut engine = Engine::new(48_000.0).expect("valid sample rate");
     engine.set_sound(sound);
     for &note in notes {
-        engine.event(Event::Press(Key { channel: 0, note }, f32::from(velocity) / 127.0));
+        engine.event(0, Event::Press(Key { channel: 0, note }, f32::from(velocity) / 127.0));
     }
-    (0..24_000)
-        .map(move |i| {
-            let voice = 0.26 * (TAU * 220.0 * i as f32 / 48_000.0).sin();
-            engine.process([voice; 2])
-        })
-        .skip(4_800)
+    let [left, right] = render(&mut engine, 24_000, sine(0.26, 220.0));
+    left.into_iter().zip(right).map(|(l, r)| [l, r]).skip(4_800)
+}
+
+#[test]
+fn the_host_buffer_size_does_not_change_the_performance() {
+    let sound = Sound { drive: 0.3, ..Sound::CREEK };
+    let press = |note| Event::Press(Key { channel: 0, note }, 0.8);
+    let events = [(3_001, press(48)), (3_001, press(64)), (9_700, press(55)), (15_013, Event::AllNotesOff(0))];
+    let perform = |sizes: &[usize]| {
+        let mut engine = Engine::new(48_000.0).expect("valid sample rate");
+        engine.set_sound(sound);
+        let mut events = events.into_iter().peekable();
+        let mut output = Vec::new();
+        for &size in sizes.iter().cycle() {
+            let start = output.len();
+            if start >= 24_000 {
+                break;
+            }
+            while let Some((at, event)) = events.next_if(|(at, _)| *at < start + size) {
+                engine.event(at - start, event);
+            }
+            output.extend_from_slice(&render(&mut engine, size, |i| sine(0.26, 170.0)(start + i))[1]);
+        }
+        output
+    };
+    let whole = perform(&[24_000]);
+    let pieces = perform(&[1, 64, 7, 511, 128, 73]);
+    let difference = whole.iter().zip(&pieces).fold(0.0_f32, |worst, (a, b)| worst.max((a - b).abs()));
+    assert!(difference < 1e-3, "outputs differ by {difference}");
 }
 
 #[test]
@@ -79,41 +114,46 @@ fn drive_adds_harmonics_to_a_fifth_without_creating_a_bass_note() {
 fn pitch_ignores_a_brief_subharmonic_but_follows_a_sung_octave_drop() {
     for strength in [0.2, 0.3, 0.4] {
         let mut engine = Engine::new(48_000.0).expect("valid sample rate");
-        for i in 0..14_400 {
-            let phase = TAU * 72.0 * i as f32 / 48_000.0;
-            let upper = (2.0 * phase).sin();
-            let voice = match i {
-                4_800..6_000 => upper + strength * phase.sin(),
-                9_600.. => phase.sin() + 0.24 * upper,
-                _ => upper,
+        for i in 0..200 {
+            let start = i * 72;
+            let voice = |offset| {
+                let phase = TAU * 72.0 * (start + offset) as f32 / 48_000.0;
+                let upper = (2.0 * phase).sin();
+                0.1 * match start + offset {
+                    4_800..6_000 => upper + strength * phase.sin(),
+                    9_600.. => phase.sin() + 0.24 * upper,
+                    _ => upper,
+                }
             };
-            engine.process([0.1 * voice; 2]);
-            let expected = match i {
+            render(&mut engine, 72, voice);
+            let expected = match start {
                 3_600..9_000 => 144.0,
                 12_000.. => 72.0,
                 _ => continue,
             };
             let pitch = engine.pitch().expect("continuous voicing");
-            assert!((pitch - expected).abs() < 0.04 * expected, "{pitch} Hz at sample {i}");
+            assert!((pitch - expected).abs() < 0.04 * expected, "{pitch} Hz at sample {start}");
         }
     }
 }
 
 #[test]
-fn bypass_delays_both_channels_exactly_and_reset_discards_pending_audio() {
+fn bypass_delays_both_channels_exactly_after_a_reset_or_a_long_rest() {
     for rate in [44_100, 48_000, 96_000] {
         let mut engine = Engine::new(rate as f32).unwrap();
         engine.set_bypass(true);
-        let impulse = [0.83, -0.49];
-        let silence = [0.0; 2];
-        engine.process(impulse);
+        engine.process(&mut [0.83], &mut [-0.49]);
         engine.reset();
-        assert_eq!(engine.process(impulse), silence);
-        for _ in 1..rate / 100 {
-            assert_eq!(engine.process(silence), silence);
+        for rest in [0, 7, rate] {
+            render(&mut engine, rest, |_| 0.0);
+            let (mut left, mut right) = (vec![0.0; rate / 50], vec![0.0; rate / 50]);
+            (left[0], right[0]) = (0.83, -0.49);
+            let (mut later_left, mut later_right) = (left.clone(), right.clone());
+            later_left.rotate_right(rate / 100);
+            later_right.rotate_right(rate / 100);
+            engine.process(&mut left, &mut right);
+            assert_eq!((left, right), (later_left, later_right));
         }
-        assert_eq!(engine.process(silence), impulse);
-        assert_eq!(engine.process(silence), silence);
     }
 }
 
@@ -128,14 +168,13 @@ fn spectral_peak(resample: f32) -> usize {
         resample,
         ..Sound::ENSEMBLE
     });
-    engine.event(Event::Press(Key { channel: 0, note: 60 }, 1.0));
+    engine.event(0, Event::Press(Key { channel: 0, note: 60 }, 1.0));
     let phase = TAU * hz(48.0) / 48_000.0;
-    let octave = (0..16_000).map(|i| {
+    let [octave, _] = render(&mut engine, 16_000, |i| {
         let at = i as f32 * phase;
-        let voice = 0.065 * at.sin() + 0.2 * (5.0 * at).sin() + 0.04 * (6.0 * at).cos();
-        engine.process([voice; 2])[0]
+        0.065 * at.sin() + 0.2 * (5.0 * at).sin() + 0.04 * (6.0 * at).cos()
     });
-    let levels = harmonics::<6>(octave.skip(4_000), hz(60.0));
+    let levels = harmonics::<6>(octave.into_iter().skip(4_000), hz(60.0));
     1 + levels.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).expect("measured harmonics").0
 }
 

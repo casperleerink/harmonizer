@@ -1,12 +1,14 @@
 use crate::{
-    Sound, hz,
+    Sound,
+    block::{Block, Lanes, Ramp},
+    hz,
     spectrum::{Cycle, Spectrum, Transform},
 };
 
 pub const POLYPHONY: usize = 16;
 pub const VIRTUAL_CHANNEL: u8 = 16;
 const STAGGER: usize = 12;
-const TOUCH_KNEE: f32 = 0.05;
+const TOUCH_KNEE: Lanes = Lanes::splat(0.05);
 const BASS_HZ: f32 = 134.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,20 +88,32 @@ impl Voice {
         }
     }
 
-    #[inline]
-    fn advance(&mut self, attack: f32, decay: f32) -> bool {
+    fn sounding(&self) -> bool {
+        !matches!(self.gate, Gate::Silent)
+    }
+
+    fn settled(&self) -> bool {
         match self.gate {
-            Gate::Silent => return false,
-            Gate::Down | Gate::Sustained => self.level += attack * (self.velocity - self.level),
-            Gate::Release => {
-                self.level *= decay;
-                if self.level < 0.0001 {
-                    self.gate = Gate::Silent;
-                    return false;
-                }
+            Gate::Silent => true,
+            Gate::Release => false,
+            Gate::Down | Gate::Sustained => {
+                (self.level - self.velocity).abs() < 1e-3 && (self.pitch - f32::from(self.key.note)).abs() < 1e-2
             }
         }
-        true
+    }
+
+    fn envelope(&mut self, attack: &Block, release: &Block, frames: usize) -> Block {
+        let (goal, curve) = if matches!(self.gate, Gate::Release) { (0.0, release) } else { (self.velocity, attack) };
+        let distance = self.level - goal;
+        let mut level = Block::default();
+        for (level, remaining) in level.lanes_mut(frames).iter_mut().zip(curve.lanes(frames)) {
+            *level = remaining.mul_add(Lanes::splat(distance), Lanes::splat(goal));
+        }
+        self.level = level.samples(frames)[frames - 1];
+        if matches!(self.gate, Gate::Release) && self.level < 0.0001 {
+            self.gate = Gate::Silent;
+        }
+        level
     }
 
     fn priority(&self, key: Key, glide: bool) -> (u8, u8, u64) {
@@ -122,8 +136,9 @@ pub(crate) struct Keyboard {
     cursor: usize,
     channels: [Channel; VIRTUAL_CHANNEL as usize + 1],
     serial: u64,
-    attack: f32,
-    decay: f32,
+    attack: Block,
+    release: Block,
+    release_ms: f32,
     normalize: f32,
     side_bass: [f32; 2],
     crossover: f32,
@@ -138,11 +153,12 @@ impl Keyboard {
             cursor: 0,
             channels: Default::default(),
             serial: 0,
-            attack: 1.0 - (-1.0 / (0.002 * rate)).exp(),
-            decay: 0.0,
+            attack: Block::decay((-1.0 / (0.002 * rate)).exp()),
+            release: Block::default(),
+            release_ms: 0.0,
             normalize: 1.0,
             side_bass: [0.0; 2],
-            crossover: 1.0 - (-std::f32::consts::TAU * BASS_HZ / rate).exp(),
+            crossover: (-std::f32::consts::TAU * BASS_HZ / rate).exp(),
             rate,
         }
     }
@@ -301,10 +317,13 @@ impl Keyboard {
         }
         let center = balance / count.max(1) as f32;
         let dt = hop as f32 / self.rate;
-        self.decay = (-6.91 / (0.001 * sound.release_ms.max(4.0) * self.rate)).exp();
+        if self.release_ms != sound.release_ms {
+            self.release_ms = sound.release_ms;
+            self.release = Block::decay((-6.91 / (0.001 * sound.release_ms.max(4.0) * self.rate)).exp());
+        }
         let slide = 1.0 - (-dt * 4000.0 / sound.glide_ms.max(0.1)).exp();
         for voice in &mut self.voices {
-            if matches!(voice.gate, Gate::Silent) {
+            if !voice.sounding() {
                 continue;
             }
             let channel = &self.channels[usize::from(voice.key.channel)];
@@ -337,33 +356,65 @@ impl Keyboard {
         }
     }
 
-    #[inline]
-    pub(crate) fn sample(&mut self, blend: f32, width: f32) -> ([f32; 2], f32) {
-        let mut power = 0.0;
-        let mut density = 0.0;
-        let mut mid = 0.0;
-        let mut side = 0.0;
-        for voice in &mut self.voices {
-            if !voice.advance(self.attack, self.decay) {
-                continue;
+    pub(crate) fn settled(&self) -> bool {
+        self.side_bass == [0.0; 2] && self.voices.iter().all(Voice::settled)
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        blend: Ramp,
+        width: Ramp,
+        frames: usize,
+        out: &mut [Block; 2],
+        strength: &mut Block,
+    ) {
+        *out = [Block::default(); 2];
+        *strength = Block::default();
+        if self.side_bass == [0.0; 2] && !self.voices.iter().any(Voice::sounding) {
+            self.normalize = 1.0;
+            return;
+        }
+        let mut density = Block::default();
+        let mut wave = Block::default();
+        let [mid, side] = &mut *out;
+        for voice in self.voices.iter_mut().filter(|voice| voice.sounding()) {
+            let level = voice.envelope(&self.attack, &self.release, frames);
+            voice.cycle.render(blend, frames, &mut wave);
+            let pan = voice.pan;
+            let layers = level.lanes(frames).iter().zip(wave.lanes(frames));
+            let sums = mid.lanes_mut(frames).iter_mut().zip(side.lanes_mut(frames));
+            let powers = strength.lanes_mut(frames).iter_mut().zip(density.lanes_mut(frames));
+            for (((level, wave), (mid, side)), (power, density)) in layers.zip(sums).zip(powers) {
+                let energy = level * level;
+                let signal = level * wave;
+                *power += energy;
+                *density += energy / (energy + (Lanes::ONE - energy) * TOUCH_KNEE);
+                *mid += signal;
+                *side = signal.mul_add(Lanes::splat(pan), *side);
             }
-            let energy = voice.level * voice.level;
-            power += energy;
-            density += energy / (energy + TOUCH_KNEE * (1.0 - energy));
-            let signal = voice.level * voice.cycle.sample(blend);
-            mid += signal;
-            side += signal * voice.pan;
         }
-        let gain = density.max(1.0).sqrt().recip();
-        self.normalize += self.attack * (gain - self.normalize);
-        mid *= self.normalize;
-        side *= self.normalize;
-        for bass in &mut self.side_bass {
-            *bass = crate::flush(*bass + self.crossover * (side - *bass));
-            side -= *bass;
+        for (power, density) in strength.lanes_mut(frames).iter_mut().zip(density.lanes_mut(frames)) {
+            *power = power.sqrt();
+            *density = density.fast_max(Lanes::ONE).sqrt().recip();
         }
-        side *= width;
-        ([mid - side, mid + side], (power.sqrt() * self.normalize).min(1.0))
+        let settling = self.attack.samples(1)[0];
+        let crossover = self.crossover;
+        let [left, right] = out.each_mut().map(|side| side.samples_mut(frames));
+        let sides = left.iter_mut().zip(right);
+        let gains = strength.samples_mut(frames).iter_mut().zip(density.samples(frames));
+        for (i, ((left, right), (strength, gain))) in sides.zip(gains).enumerate() {
+            self.normalize = settling * self.normalize + (1.0 - settling) * gain;
+            *strength = (*strength * self.normalize).min(1.0);
+            let mid = *left * self.normalize;
+            let mut side = *right * self.normalize;
+            for bass in &mut self.side_bass {
+                *bass = crossover * *bass + (1.0 - crossover) * side;
+                side -= *bass;
+            }
+            side *= width.at(i);
+            (*left, *right) = (mid - side, mid + side);
+        }
+        self.side_bass = self.side_bass.map(|bass| if bass.abs() < 1e-7 { 0.0 } else { bass });
     }
 }
 

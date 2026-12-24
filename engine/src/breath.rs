@@ -1,4 +1,10 @@
-use crate::{Timing, flush, input::Input, spectrum::Spectrum};
+use crate::{
+    Timing,
+    block::{Block, Ramp},
+    flush,
+    input::Input,
+    spectrum::Spectrum,
+};
 use std::f32::consts::TAU;
 
 pub(super) struct Breath {
@@ -16,7 +22,7 @@ impl Breath {
             previous: Frame::default(),
             current: Frame::default(),
             low: 0.0,
-            pole: 1.0 - (-TAU * 700.0 / rate).exp(),
+            pole: (-TAU * 700.0 / rate).exp(),
         }
     }
 
@@ -38,13 +44,16 @@ impl Breath {
         self.current = Frame { gain, voiced: source.voiced, period, ahead };
     }
 
-    #[inline]
-    pub(super) fn sample(&mut self, input: &Input, dry: f32, age: f32, blend: f32) -> f32 {
-        let a = self.previous.residual(input, dry, age);
-        let b = self.current.residual(input, dry, age);
-        let air = a + blend * (b - a);
-        self.low = flush(self.low + self.pole * (air - self.low));
-        air - self.low
+    pub(super) fn render(&mut self, input: &Input, latency: usize, blend: Ramp, frames: usize, out: &mut Block) {
+        let mut next = Block::default();
+        self.previous.residual(input, latency, frames, out);
+        self.current.residual(input, latency, frames, &mut next);
+        for (i, (out, next)) in out.samples_mut(frames).iter_mut().zip(next.samples(frames)).enumerate() {
+            let air = *out + blend.at(i) * (next - *out);
+            self.low = self.pole * self.low + (1.0 - self.pole) * air;
+            *out = air - self.low;
+        }
+        self.low = flush(self.low);
     }
 }
 
@@ -57,14 +66,29 @@ struct Frame {
 }
 
 impl Frame {
-    #[inline]
-    fn residual(self, input: &Input, dry: f32, age: f32) -> f32 {
-        if self.voiced == 0.0 || self.gain == 0.0 {
-            return self.gain * dry;
+    fn residual(self, input: &Input, latency: usize, frames: usize, out: &mut Block) {
+        if self.gain == 0.0 {
+            out.samples_mut(frames).fill(0.0);
+            return;
         }
-        let before = input.mono(age + self.period);
-        let prediction =
-            if self.ahead > 0.0 { before + self.ahead * (input.mono(age - self.period) - before) } else { before };
-        self.gain * ((1.0 - self.voiced) * dry + self.voiced * 0.45 * (dry - prediction))
+        let dry = input.mono(latency, frames);
+        if self.voiced == 0.0 {
+            for (out, dry) in out.samples_mut(frames).iter_mut().zip(dry) {
+                *out = self.gain * dry;
+            }
+            return;
+        }
+        input.between(latency as f32 + self.period, frames, out);
+        if self.ahead > 0.0 {
+            let mut after = Block::default();
+            input.between(latency as f32 - self.period, frames, &mut after);
+            for (out, after) in out.samples_mut(frames).iter_mut().zip(after.samples(frames)) {
+                *out += self.ahead * (after - *out);
+            }
+        }
+        let pitched = 0.45 * self.voiced;
+        for (out, dry) in out.samples_mut(frames).iter_mut().zip(dry) {
+            *out = self.gain * ((1.0 - self.voiced) * dry + pitched * (dry - *out));
+        }
     }
 }
