@@ -9,6 +9,8 @@ workspace = true
 
 [dependencies]
 realfft.workspace = true
+wide.workspace = true
+bytemuck.workspace = true
 
 [dev-dependencies]
 hound.workspace = true

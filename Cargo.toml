@@ -3,13 +3,15 @@ members = ["engine", "plugin", "xtask"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 publish = false
 
 [workspace.dependencies]
 harmony-engine = { path = "engine" }
 realfft = "3.5"
+wide = "1.8"
+bytemuck = "1.24"
 hound = "3.5"
 midly = { version = "0.5.3", default-features = false, features = ["std"] }
 nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3", "assert_process_allocs"] }
@@ -46,6 +48,8 @@ rustfft = { opt-level = 3 }
 rune = { opt-level = 2 }
 
 [profile.release]
+codegen-units = 1
+lto = "fat"
 strip = "debuginfo"
 
 [patch.crates-io]

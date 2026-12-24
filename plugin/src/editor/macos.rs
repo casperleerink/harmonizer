@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const TICK: f64 = 1.0 / 60.0;
+const POLL: Duration = Duration::from_millis(30);
 const HOSTED: &CStr = c"hosted";
 
 struct Hosted {
@@ -26,6 +27,7 @@ struct Hosted {
     woken: Arc<AtomicBool>,
     stale: bool,
     due: Option<Instant>,
+    polled: Instant,
     shown: Cursor,
     held: Mods,
 }
@@ -71,6 +73,7 @@ pub(super) fn open(window: Window, size: (u32, u32)) -> Result<Open, String> {
         woken,
         stale: true,
         due: None,
+        polled: Instant::now(),
         shown: Cursor::Default,
         held: Mods::default(),
     }));
@@ -139,10 +142,18 @@ fn tick(hosted: &Weak<RefCell<Hosted>>, view: &NSView) {
     let Some(hosted) = hosted.upgrade() else { return };
     let Ok(mut hosted) = hosted.try_borrow_mut() else { return };
     let hosted = &mut *hosted;
-    hosted.stale |= hosted.woken.swap(false, Ordering::AcqRel) || hosted.due.is_some_and(|due| Instant::now() >= due);
     let seen = !view.isHiddenOrHasHiddenAncestor()
         && view.window().is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible));
-    if !hosted.stale || !seen {
+    if !seen {
+        return;
+    }
+    let now = Instant::now();
+    if now >= hosted.polled + POLL {
+        hosted.polled = now;
+        hosted.stale |= hosted.rune.runtime_mut().update_if(Window::poll);
+    }
+    hosted.stale |= hosted.woken.swap(false, Ordering::AcqRel) || hosted.due.is_some_and(|due| now >= due);
+    if !hosted.stale {
         return;
     }
     let frame = autoreleasepool(|_| hosted.rune.frame());

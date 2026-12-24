@@ -18,7 +18,7 @@ use std::{
     error::Error,
     io,
     sync::{Arc, atomic::Ordering::Relaxed},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokens::{FAMILY, FONT, NOTE, Tone, gap};
 
@@ -165,7 +165,6 @@ impl Window {
     }
 
     fn poll(&mut self, tx: &mut Tx) -> bool {
-        tx.wake_after(Duration::from_millis(25));
         let now = Instant::now();
         let changed = self.display.read(&self.panel.monitor, now.duration_since(self.time).as_secs_f32());
         self.time = now;
@@ -194,7 +193,6 @@ fn spec() -> AppSpec<Window> {
     AppSpec {
         fonts: &[FONT],
         families: (FAMILY, FAMILY),
-        poll: Some(|window: &mut Window, _, tx| window.poll(tx)),
         ..AppSpec::new("Harmonizer", (SIZE.width as f32, SIZE.height as f32), || unreachable!(), view)
     }
 }

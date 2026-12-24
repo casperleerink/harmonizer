@@ -103,39 +103,45 @@ impl Plugin for Harmonizer {
         engine.set_bypass(self.parameters.bypass.value());
         #[cfg(target_os = "macos")]
         self.monitor.keyboard(engine, &mut self.latched);
-        let mut peaks = [0.0_f32; 3];
-        let mut next = context.next_event();
-        let samples = buffer.samples();
-        let channels = buffer.as_slice();
-        for index in 0..samples {
-            while let Some(event) = next.filter(|event| event.timing() as usize <= index) {
-                handle(engine, event);
-                next = context.next_event();
-            }
-            let left = channels[0][index];
-            let right = if self.mono_input { left } else { channels[1][index] };
-            let [l, r] = engine.process([left, right]);
-            if channels.len() == 1 {
-                channels[0][index] = 0.5 * (l + r);
-            } else {
-                channels[0][index] = l;
-                channels[1][index] = r;
-            }
-            peaks[0] = peaks[0].max(left.abs()).max(right.abs());
-            peaks[1] = peaks[1].max(l.abs());
-            peaks[2] = peaks[2].max(r.abs());
-        }
-        while let Some(event) = next {
+        while let Some(event) = context.next_event() {
             handle(engine, event);
-            next = context.next_event();
         }
+        let peaks = match buffer.as_slice() {
+            [left, right] => {
+                if self.mono_input {
+                    right.copy_from_slice(left);
+                }
+                let input = peak(left).max(peak(right));
+                engine.process(left, right);
+                [input, peak(left), peak(right)]
+            }
+            [mono] => {
+                let input = peak(mono);
+                let mut side = [0.0; 256];
+                for mono in mono.chunks_mut(side.len()) {
+                    let side = &mut side[..mono.len()];
+                    side.copy_from_slice(mono);
+                    engine.process(mono, side);
+                    for (mono, side) in mono.iter_mut().zip(side) {
+                        *mono = 0.5 * (*mono + *side);
+                    }
+                }
+                [input, peak(mono), peak(mono)]
+            }
+            _ => return ProcessStatus::Error("Unsupported channel layout"),
+        };
         #[cfg(target_os = "macos")]
         self.monitor.publish(engine, peaks);
         if engine.frozen() { ProcessStatus::KeepAlive } else { ProcessStatus::Tail(engine.tail_samples()) }
     }
 }
 
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |peak, sample| peak.max(sample.abs()))
+}
+
 fn handle(engine: &mut Engine, event: NoteEvent<()>) {
+    let offset = event.timing() as usize;
     let event = match event {
         NoteEvent::NoteOn { channel, key, velocity, .. } => {
             let (Some(channel), Some(note)) = (channel.number(), key.number()) else { return };
@@ -145,12 +151,13 @@ fn handle(engine: &mut Engine, event: NoteEvent<()>) {
             let choke = matches!(event, NoteEvent::Choke { .. });
             let channels = channel.number().map_or(0..16, |ch| ch..ch.saturating_add(1));
             for channel in channels {
-                engine.event(match (key.number(), choke) {
+                let event = match (key.number(), choke) {
                     (Some(note), true) => Event::Choke(Key { channel, note }),
                     (Some(note), false) => Event::Release(Key { channel, note }),
                     (None, true) => Event::AllSoundOff(channel),
                     (None, false) => Event::AllNotesOff(channel),
-                });
+                };
+                engine.event(offset, event);
             }
             return;
         }
@@ -165,7 +172,7 @@ fn handle(engine: &mut Engine, event: NoteEvent<()>) {
         }
         _ => return,
     };
-    engine.event(event);
+    engine.event(offset, event);
 }
 
 impl ClapPlugin for Harmonizer {

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod analysis;
+mod block;
 mod breath;
 mod input;
 mod keyboard;
@@ -14,6 +15,7 @@ pub use keyboard::{Event, Key, POLYPHONY, VIRTUAL_CHANNEL};
 pub use sound::Sound;
 
 use analysis::Analysis;
+use block::{BLOCK, Ramp};
 use input::Input;
 use keyboard::Keyboard;
 use mix::{Layers, Mix};
@@ -34,7 +36,6 @@ struct Timing {
     hop: usize,
     lookahead: usize,
     latency: usize,
-    smoothing: f32,
 }
 
 impl Timing {
@@ -44,7 +45,11 @@ impl Timing {
         }
         let hop = (rate * 0.0015).round() as usize;
         let lookahead = (rate * 0.0085).round() as usize;
-        Some(Self { rate, hop, lookahead, latency: lookahead + hop, smoothing: 1.0 - (-1.0 / (rate * 0.005)).exp() })
+        Some(Self { rate, hop, lookahead, latency: lookahead + hop })
+    }
+
+    fn rest(&self) -> usize {
+        self.latency + (0.1 * self.rate) as usize
     }
 }
 
@@ -56,6 +61,7 @@ pub struct Engine {
     tuned: Cycle,
     anchor: Cycle,
     room: Room,
+    layers: Layers,
     timing: Timing,
     sound: Sound,
     mix: Mix,
@@ -66,6 +72,7 @@ pub struct Engine {
     pending: VecDeque<(u64, Event)>,
     frame: u64,
     position: usize,
+    quiet: usize,
 }
 
 impl Engine {
@@ -78,13 +85,14 @@ impl Engine {
         let sound = Sound::default();
         let mix = Mix::new(&sound, false);
         Some(Self {
-            input: Input::new(rate, timing.lookahead),
+            input: Input::new(rate, timing.lookahead, timing.latency),
             keyboard: Keyboard::new(rate),
             transform: Transform::new(rate),
             analysis: Analysis::new(rate),
             tuned: Cycle::default(),
             anchor: Cycle::default(),
             room: Room::new(rate),
+            layers: Layers::default(),
             timing,
             sound,
             mix,
@@ -95,6 +103,7 @@ impl Engine {
             pending: VecDeque::with_capacity(1024),
             frame: 0,
             position: 0,
+            quiet: 0,
         })
     }
 
@@ -147,16 +156,17 @@ impl Engine {
         self.pending.clear();
         self.frame = 0;
         self.position = 0;
+        self.quiet = 0;
         self.set_sound(self.sound);
         self.set_bypass(self.bypass);
     }
 
-    pub fn event(&mut self, event: Event) {
+    pub fn event(&mut self, offset: usize, event: Event) {
         if self.pending.len() == self.pending.capacity() {
             self.pending.clear();
             self.keyboard.reset();
         }
-        self.pending.push_back((self.frame + self.timing.latency as u64, event));
+        self.pending.push_back((self.frame + (offset + self.timing.latency) as u64, event));
     }
 
     fn prepare(&mut self) {
@@ -170,46 +180,72 @@ impl Engine {
         let anchor = f32::from(self.sound.root);
         let tuned = hz(analysis.tuned());
         self.keyboard.prepare(&mut self.transform, source, &self.sound, motion, hop, drive);
-        self.anchor.prepare(&mut self.transform, source, hz(anchor), hz(anchor - self.sound.formant), hop, drive);
-        self.tuned.prepare(&mut self.transform, &analysis.source, tuned, tuned, hop, drive);
+        let audible = |layer: fn(&Mix) -> f32| layer(&self.mix).max(layer(&self.target)) > 1e-6;
+        if audible(|mix| mix.anchor) {
+            self.anchor.prepare(&mut self.transform, source, hz(anchor), hz(anchor - self.sound.formant), hop, drive);
+        } else {
+            self.anchor.start(0.0);
+        }
+        if audible(|mix| mix.tuned) {
+            self.tuned.prepare(&mut self.transform, &analysis.source, tuned, tuned, hop, drive);
+        } else {
+            self.tuned.start(0.0);
+        }
     }
 
-    #[inline]
-    pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
-        self.input.push(input);
-        while self.pending.front().is_some_and(|(due, _)| *due <= self.frame) {
-            if let Some((_, event)) = self.pending.pop_front() {
-                self.keyboard.event(event, &self.sound);
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len().min(right.len());
+        let (left, right) = (&mut left[..frames], &mut right[..frames]);
+        let peak = |sides: [&[f32]; 2]| sides.into_iter().flatten().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+        let silent = peak([left, right]) == 0.0 && self.pending.is_empty();
+        if silent && self.quiet > self.timing.rest() {
+            self.mix = self.target;
+            self.bypass_mix = f32::from(self.bypass);
+            self.frame += frames as u64;
+            return;
+        }
+        let mut done = 0;
+        while done < frames {
+            while self.pending.front().is_some_and(|(due, _)| *due <= self.frame) {
+                if let Some((_, event)) = self.pending.pop_front() {
+                    self.keyboard.event(event, &self.sound);
+                }
             }
+            let wait = self.pending.front().map_or(BLOCK, |(due, _)| (due - self.frame) as usize);
+            let next = done + (frames - done).min(self.timing.hop - self.position).min(BLOCK).min(wait);
+            self.render(&mut left[done..next], &mut right[done..next]);
+            done = next;
         }
-        if self.position == 0 {
-            self.prepare();
-        }
-        let blend = self.position as f32 / self.timing.hop as f32;
-        self.frame += 1;
-        self.position += 1;
-        if self.position == self.timing.hop {
-            self.position = 0;
-        }
+        let resting = silent && !self.frozen() && self.keyboard.settled() && peak([left, right]) < 1e-7;
+        self.quiet = if resting { self.quiet + frames } else { 0 };
+    }
 
-        self.mix.follow(&self.target, self.timing.smoothing);
-        let mix = self.mix;
-        let dry = self.input.stereo(self.timing.latency);
-        let mono = 0.5 * (dry[0] + dry[1]);
-        let residual = self.analysis.breath.sample(&self.input, mono, self.timing.latency as f32, blend);
-        let (keys, strength) = self.keyboard.sample(blend, mix.width);
-        let layers = Layers {
-            dry,
-            keys,
-            strength,
-            residual,
-            tuned: self.tuned.sample(blend),
-            anchor: self.anchor.sample(blend),
-        };
-        let step = 1.0 / (self.timing.rate * 0.005);
-        self.bypass_mix =
-            if self.bypass { (self.bypass_mix + step).min(1.0) } else { (self.bypass_mix - step).max(0.0) };
-        mix.render(layers, &mut self.room, self.bypass_mix)
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len();
+        if self.position == 0 {
+            self.input.push(&left[..1], &right[..1]);
+            self.prepare();
+            self.input.push(&left[1..], &right[1..]);
+        } else {
+            self.input.push(left, right);
+        }
+        let hop = self.timing.hop as f32;
+        let blend = Ramp::new(self.position as f32 / hop, 1.0 / hop);
+        let elapsed = frames as f32 / (self.timing.rate * 0.005);
+        let mix = self.mix.follow(&self.target, 1.0 - (-elapsed).exp(), frames);
+        let bypass = self.bypass_mix;
+        self.bypass_mix = if self.bypass { (bypass + elapsed).min(1.0) } else { (bypass - elapsed).max(0.0) };
+        let latency = self.timing.latency;
+        let Layers { keys, strength, tuned, anchor, breath, .. } = &mut self.layers;
+        self.keyboard.render(blend, mix.width, frames, keys, strength);
+        self.tuned.render(blend, frames, tuned);
+        self.anchor.render(blend, frames, anchor);
+        self.analysis.breath.render(&self.input, latency, blend, frames, breath);
+        let dry = self.input.dry(latency, frames);
+        let bypass = Ramp::between(bypass, self.bypass_mix, frames);
+        mix.render(&mut self.layers, dry, &mut self.room, bypass, [left, right]);
+        self.position = (self.position + frames) % self.timing.hop;
+        self.frame += frames as u64;
     }
 }
 
