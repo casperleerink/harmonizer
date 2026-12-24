@@ -56,6 +56,10 @@ impl Input {
         self.tracker.settle();
     }
 
+    pub(crate) fn rest(&mut self, frames: usize, opening: bool) {
+        self.tracker.rest(frames, opening);
+    }
+
     pub(crate) fn measure(&mut self) -> (Pitch, f32) {
         (self.tracker.measure(), self.tracker.power)
     }

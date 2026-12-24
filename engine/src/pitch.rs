@@ -73,6 +73,17 @@ impl Tracker {
         self.countdown -= 1;
     }
 
+    pub(crate) fn rest(&mut self, frames: usize, opening: bool) {
+        self.countdown = (self.countdown + self.stride - frames % self.stride) % self.stride;
+        if opening {
+            self.follow_power(0.0);
+        }
+    }
+
+    fn follow_power(&mut self, power: f32) {
+        self.recent_power = power.max((self.recent_power * 0.996).max(1e-8));
+    }
+
     pub(crate) fn settle(&mut self) {
         self.power = crate::flush(self.power);
         self.filter = self.filter.map(crate::flush);
@@ -80,7 +91,7 @@ impl Tracker {
 
     pub(crate) fn measure(&mut self) -> Pitch {
         let power = self.correlator.update();
-        self.recent_power = power.max((self.recent_power * 0.996).max(1e-8));
+        self.follow_power(power);
         if power < 1e-8 {
             self.contour = Contour::default();
             self.periodicity = 0.0;

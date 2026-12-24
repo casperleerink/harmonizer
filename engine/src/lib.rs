@@ -49,7 +49,7 @@ impl Timing {
     }
 
     fn rest(&self) -> usize {
-        self.latency + (0.1 * self.rate) as usize
+        self.latency + (0.2 * self.rate) as usize
     }
 }
 
@@ -170,8 +170,7 @@ impl Engine {
     }
 
     fn prepare(&mut self) {
-        let analysis = &mut self.analysis;
-        analysis.update(&mut self.input, &mut self.transform, &self.timing, self.freeze || self.keyboard.frozen());
+        let analysis = &self.analysis;
         let source = analysis.harmony();
         let motion = analysis.inflection();
         self.target.live = if analysis.holding() { 0.0 } else { 1.0 };
@@ -196,14 +195,6 @@ impl Engine {
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let frames = left.len().min(right.len());
         let (left, right) = (&mut left[..frames], &mut right[..frames]);
-        let within = |limit: f32, sides: [&[f32]; 2]| sides.into_iter().flatten().all(|x| x.abs() <= limit);
-        let silent = self.pending.is_empty() && within(0.0, [left, right]);
-        if silent && self.quiet > self.timing.rest() {
-            self.mix = self.target;
-            self.bypass_mix = f32::from(self.bypass);
-            self.frame += frames as u64;
-            return;
-        }
         let mut done = 0;
         while done < frames {
             while self.pending.front().is_some_and(|(due, _)| *due <= self.frame) {
@@ -216,34 +207,48 @@ impl Engine {
             self.render(&mut left[done..next], &mut right[done..next]);
             done = next;
         }
-        let resting = silent && !self.frozen() && self.keyboard.settled() && within(1e-7, [left, right]);
-        self.quiet = if resting { self.quiet + frames } else { 0 };
     }
 
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         let frames = left.len();
-        if self.position == 0 {
+        let silent = left.iter().chain(&*right).all(|&sample| sample == 0.0);
+        let resting = silent && self.quiet > self.timing.rest();
+        let opening = self.position == 0;
+        if resting {
+            self.input.rest(frames, opening);
+        } else if opening {
+            let freeze = self.freeze || self.keyboard.frozen();
             self.input.push(&left[..1], &right[..1]);
-            self.prepare();
+            self.analysis.update(&mut self.input, &mut self.transform, &self.timing, freeze);
             self.input.push(&left[1..], &right[1..]);
         } else {
             self.input.push(left, right);
         }
+        if opening {
+            self.prepare();
+        }
         let hop = self.timing.hop as f32;
         let blend = Ramp::new(self.position as f32 / hop, 1.0 / hop);
-        let elapsed = frames as f32 / (self.timing.rate * 0.005);
-        let mix = self.mix.follow(&self.target, 1.0 - (-elapsed).exp(), frames);
-        let bypass = self.bypass_mix;
-        self.bypass_mix = if self.bypass { (bypass + elapsed).min(1.0) } else { (bypass - elapsed).max(0.0) };
+        let step = 1.0 / (self.timing.rate * 0.005);
+        let mix = self.mix.follow(&self.target, 1.0 - (-step * frames as f32).exp(), frames);
+        let step = if self.bypass { step } else { -step };
+        let bypass = Ramp::new(self.bypass_mix + step, step);
+        self.bypass_mix = (self.bypass_mix + step * frames as f32).clamp(0.0, 1.0);
         let latency = self.timing.latency;
         let Layers { keys, strength, tuned, anchor, breath, .. } = &mut self.layers;
         self.keyboard.render(blend, mix.width, frames, keys, strength);
         self.tuned.render(blend, frames, tuned);
         self.anchor.render(blend, frames, anchor);
-        self.analysis.breath.render(&self.input, latency, blend, frames, breath);
-        let dry = self.input.dry(latency, frames);
-        let bypass = Ramp::between(bypass, self.bypass_mix, frames);
-        mix.render(&mut self.layers, dry, &mut self.room, bypass, [left, right]);
+        if resting {
+            self.quiet += frames;
+        } else {
+            self.analysis.breath.render(&self.input, latency, blend, frames, breath);
+            let dry = self.input.dry(latency, frames);
+            mix.render(&mut self.layers, dry, &mut self.room, bypass, [left, right]);
+            let sounding = self.keyboard.sounding() || self.tuned.sounding() || self.anchor.sounding();
+            let settled = silent && !sounding && self.layers.faded(frames);
+            self.quiet = if settled { self.quiet + frames } else { 0 };
+        }
         self.position = (self.position + frames) % self.timing.hop;
         self.frame += frames as u64;
     }
